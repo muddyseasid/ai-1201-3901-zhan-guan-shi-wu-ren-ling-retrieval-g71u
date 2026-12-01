@@ -25,7 +25,8 @@ class DocumentStore:
                 if self.data.exists():
                     contents = json.loads(self.data.read_bytes())
                 else:
-                    contents = {'clock': 0, 'current': 0, 'editions': [], 'events': [], 'embargoes': {}}
+                    contents = {'clock': 0, 'current': 0, 'editions': [], 'events': [], 'embargoes': {},
+                                'watermark': {}}
                 before = encoded(contents) if update else None
                 yield contents
                 if update and encoded(contents) != before:
@@ -54,7 +55,8 @@ class DocumentStore:
 
 def edition(document, number):
     if number == 0:
-        return {'rows': {}, 'index': {}, 'policy': {}, 'latest': {}, 'parent': 0, 'digest': ''}
+        return {'rows': {}, 'index': {}, 'policy': {}, 'latest': {}, 'parent': 0, 'digest': '',
+                'quarantine': []}
     if number > len(document['editions']):
         raise Missing('UNKNOWN_GENERATION')
     return document['editions'][number-1]
@@ -72,6 +74,19 @@ def append_activation(document, operation, owner):
                                'operation': operation, 'operator': owner})
 
 
+def quarantine_impact(changes, records):
+    """Classify isolated bad rows by whether they would have altered the recall
+    competition (same business key) or the visible group composition (same group)."""
+    groups = {row['group'] for row in records.values()}
+    impacted = set()
+    for item in changes.quarantined:
+        if item.get('key') is not None and item['key'] in records:
+            impacted.add(item['key'])
+        if item.get('group') in groups:
+            impacted.add(item['group'])
+    return impacted
+
+
 class Catalog:
     def __init__(self, path, compiler):
         self.database = DocumentStore(path)
@@ -82,7 +97,7 @@ class Catalog:
             current = doc['current']
             payload = edition(doc, current)
             return Snapshot(doc['clock'], current, payload['parent'], payload['digest'], payload['index'],
-                            payload['policy'], doc['embargoes'], payload['rows'])
+                            payload['policy'], doc['embargoes'], payload['rows'], tuple(payload.get('quarantine', ())))
 
     def promote(self, request):
         mapping(request, 'catalog acceptance')
@@ -93,12 +108,17 @@ class Catalog:
             active = doc['current']
             former = edition(doc, active)
             records, latest = former['rows'].copy(), former['latest'].copy()
+            watermark = doc.setdefault('watermark', {})
             for key in changes.removed.keys() | changes.records.keys():
                 incoming = changes.records.get(key)
                 incoming_revision = incoming['revision'] if incoming else changes.removed[key]
-                if incoming_revision <= latest.get(key, 0) and (incoming is None or incoming != records.get(key)):
+                # The watermark is document-wide and never moves backwards. An equal revision is an
+                # idempotent retry (deduped below), but anything older stays blocked — even after a
+                # rollback, so an old withdrawal keeps rejecting stale revisions.
+                if incoming_revision < watermark.get(key, 0):
                     raise Conflict(f'{key}: STALE_RECORD' if incoming else f'{key}: STALE_TOMBSTONE')
-                latest[key] = incoming_revision
+                watermark[key] = max(watermark.get(key, 0), incoming_revision)
+                latest[key] = max(latest.get(key, 0), incoming_revision)
                 if incoming is None:
                     records.pop(key, None)
                 else:
@@ -107,15 +127,19 @@ class Catalog:
                 raise ContractError('CATALOG_CAPACITY')
             policy = mapping(request.get('policy', former['policy']), 'catalog policy')
             index = self.compiler(records, policy, former['index'], changes.records.keys() | changes.removed.keys())
-            entry = dict(rows=records, latest=latest, policy=policy, index=index)
+            impacted_groups = sorted(quarantine_impact(changes, records))
+            entry = dict(rows=records, latest=latest, policy=policy, index=index,
+                         quarantine=list(changes.quarantined), impacted_groups=impacted_groups)
             digest = fingerprint(entry)
+            receipt = dict(rejected=changes.rejected, quarantine=list(changes.quarantined),
+                           impacted_groups=impacted_groups, degraded=bool(impacted_groups))
             if digest == former['digest']:
-                return dict(epoch=doc['clock'], version=active, digest=digest, rejected=changes.rejected, unchanged=True)
+                return dict(epoch=doc['clock'], version=active, digest=digest, unchanged=True, **receipt)
             doc['editions'].append(entry | {'parent':active,'digest':digest})
             doc['current'] = len(doc['editions'])
             append_activation(doc, 'publish', owner)
             return dict(epoch=doc['clock'], version=doc['current'], digest=digest,
-                        rejected=changes.rejected, accepted=len(changes.records), removed=len(changes.removed))
+                        accepted=len(changes.records), removed=len(changes.removed), **receipt)
 
     def restore(self, request):
         edition_no = integer(request.get('version'), 'target edition', 1)
@@ -150,7 +174,10 @@ class Catalog:
         with self.database.transaction() as data:
             item = edition(data, version)
             return {'version':version, 'records':len(item['rows']), 'digest':item['digest'], 'parent':item['parent'],
-                    'tombstones':len(item['latest'].keys()-item['rows'].keys())}
+                    'tombstones':len(item['latest'].keys()-item['rows'].keys()),
+                    'quarantined':len(item.get('quarantine', ())),
+                    'impacted_groups':list(item.get('impacted_groups', ())),
+                    'degraded':bool(item.get('impacted_groups'))}
 
     def history(self, after=0):
         with self.database.transaction() as current:

@@ -27,5 +27,8 @@
 | TRAP-45 | 混合全角与表情的别名仍能回切原文 | `src/hallclaim/alias_editor/service.py` | `tests/test_alias_editor.py::TestRetrieval::test_rewrite_offsets` |
 | TRAP-53 | 加入其他候选不改变已存在候选的信号 | `src/hallclaim/proof_strength/service.py` | `tests/test_proof_strength.py::TestSignal::test_candidate_invariance_in_mixed_batch` |
 | TRAP-54 | 修改字典后下游不复用上一份索引 | `src/hallclaim/alias_editor/service.py` | `tests/test_alias_editor.py::TestRetrieval::test_upstream_dictionary_replacement` |
+| TRAP-55 | 隔离坏行拆散同组竞争后独苗凭大分差误进自动建议 | `src/hallclaim/handover_book/service.py` `src/hallclaim/claim_choices/confidence_band.py` | `tests/test_integration.py::TestEntryPoint::test_impactful_bad_row_keeps_cards_but_downgrades_suggestion` |
+| TRAP-56 | 回滚后旧撤回失效，陈旧修订被重新采纳 | `src/hallclaim/handover_book/service.py` | `tests/test_handover_book.py::TestCatalog::test_watermark_blocks_stale_revision_after_rollback` |
+| TRAP-57 | 查单途中代际变化丢失旧代际回执 | `src/hallclaim/flow.py` | `tests/test_integration.py::TestEntryPoint::test_generation_change_during_request_reevaluates_and_keeps_old_receipt` |
 
-发布安装同一个版本的索引、信号、限制与排序策略。服务以一次读取获得内容和实时限制，每张回执记录使用的版本与激活代际。
+发布安装同一个版本的索引、信号、限制与排序策略。服务以一次读取获得内容和实时限制，每张回执记录使用的版本与激活代际。坏行隔离清单按代际随版本持久化，并在发布回执与 `/activity` 的代际信息中给出受影响分组；文档级修订水位线独立于当前版本，保证回滚或重启后旧撤回仍然挡住陈旧修订。

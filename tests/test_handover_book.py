@@ -67,3 +67,48 @@ class TestCatalog(Base):
         self.assertEqual(outcome['accepted'], 1)
         self.assertEqual(outcome['rejected'][0]['row'], 1)
         self.assertNotIn('bad', self.desk.catalog.read().rows)
+
+    def test_bad_row_targeting_live_group_degrades_release(self):
+        self.publish()
+        live_group = SAMPLE['group']
+        rogue = {'key': 'rogue', 'group': live_group, 'title': SAMPLE['title'],
+                 'starts': 15001, 'ends': 15000}
+        outcome = self.desk.catalog.promote(
+            {'expected_epoch': 1, 'records': [SAMPLE | {'key': 'extra', 'revision': 2}, rogue]})
+        self.assertTrue(outcome['degraded'])
+        self.assertEqual(outcome['impacted_groups'], [live_group])
+        self.assertEqual(outcome['quarantine'][0]['group'], live_group)
+        snapshot = self.desk.catalog.read()
+        self.assertNotIn('rogue', snapshot.rows)
+        self.assertEqual(snapshot.quarantine[0]['key'], 'rogue')
+
+    def test_bad_row_for_unrelated_group_keeps_release_clean(self):
+        self.publish()
+        rogue = {'key': 'rogue', 'group': 'electronics', 'title': '充电器失物登记',
+                 'starts': 15001, 'ends': 15000}
+        outcome = self.desk.catalog.promote(
+            {'expected_epoch': 1, 'records': [SAMPLE | {'key': 'extra', 'revision': 2}, rogue]})
+        self.assertFalse(outcome['degraded'])
+        self.assertEqual(outcome['impacted_groups'], [])
+        self.assertEqual(len(outcome['rejected']), 1)
+
+    def test_watermark_blocks_stale_revision_after_rollback(self):
+        self.publish()
+        self.desk.catalog.promote({'expected_epoch': 1, 'remove': [{'key': 'first', 'revision': 2}]})
+        self.desk.catalog.restore({'expected_epoch': 2, 'version': 1})
+        # The row is visible again at revision 1, but the withdrawal at revision 2 is remembered.
+        self.assertEqual(self.desk.catalog.read().rows['first']['revision'], 1)
+        with self.assertRaisesRegex(Conflict, 'STALE_RECORD'):
+            self.desk.catalog.promote({'expected_epoch': 3, 'records': [SAMPLE]})
+
+    def test_watermark_survives_restart_and_keeps_stale_tombstone_power(self):
+        self.publish()
+        self.desk.catalog.promote({'expected_epoch': 1, 'remove': [{'key': 'first', 'revision': 2}]})
+        self.desk.catalog.restore({'expected_epoch': 2, 'version': 1})
+        reopened = self.restart()
+        with self.assertRaisesRegex(Conflict, 'STALE_RECORD'):
+            reopened.catalog.promote({'expected_epoch': 3, 'records': [SAMPLE]})
+        # A genuinely newer revision is still accepted.
+        advanced = reopened.catalog.promote(
+            {'expected_epoch': 3, 'records': [SAMPLE | {'revision': 3}]})
+        self.assertEqual(advanced['version'], 3)

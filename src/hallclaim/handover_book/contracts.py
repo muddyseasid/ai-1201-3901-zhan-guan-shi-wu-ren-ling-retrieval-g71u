@@ -14,6 +14,7 @@ class Snapshot:
     policy: Mapping
     holds: Mapping
     rows: Mapping
+    quarantine: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -21,15 +22,35 @@ class ChangeSet:
     records: Mapping
     removed: Mapping
     rejected: tuple
+    quarantined: tuple = ()
+
+
+def soft_identifier(value, default=None):
+    """Best-effort identifier used to classify a row that failed full validation."""
+    if value is None:
+        return default
+    try:
+        return identifier(value, 'quarantine field')
+    except ContractError:
+        return default
+
+
+def quarantine_identity(raw, index):
+    data = mapping(raw, 'catalog item') if isinstance(raw, Mapping) else {}
+    return {'row': index, 'key': soft_identifier(data.get('key')),
+            'group': soft_identifier(data.get('group', 'general'), 'general')}
 
 
 def parse_changes(body):
-    clean, retired, rejected = {}, {}, []
+    clean, retired, rejected, quarantined = {}, {}, [], []
     for index, value in enumerate(sequence(body.get('records', []), 'records', 300)):
         try:
             row = record(value)
         except (ContractError, ValueError) as error:
+            item = quarantine_identity(value, index)
+            item['reason'] = str(error)
             rejected.append({'row': index, 'reason': str(error)})
+            quarantined.append(item)
             continue
         old = clean.get(row['key'])
         if old is not None:
@@ -46,4 +67,4 @@ def parse_changes(body):
         retired[key] = revision
     if rejected and not clean and not retired and 'policy' not in body:
         raise ContractError('NO_VALID_CHANGES')
-    return ChangeSet(clean, retired, tuple(rejected))
+    return ChangeSet(clean, retired, tuple(rejected), tuple(quarantined))

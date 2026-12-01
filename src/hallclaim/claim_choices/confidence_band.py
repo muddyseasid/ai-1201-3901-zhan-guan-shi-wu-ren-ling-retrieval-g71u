@@ -86,6 +86,16 @@ def operator_decisions(rows, policy):
     return display
 
 
+def impacted_quarantine_groups(entries, snapshot):
+    """Groups whose competition or share was distorted by an isolated bad row.
+    Checked against the full eligible pool (before entity dedup), so a distorted
+    group still tightens eligibility even when its card merges under another leader."""
+    manifest = getattr(snapshot, 'quarantine', ()) or ()
+    quarantined_groups = {item.get('group') for item in manifest if item.get('group')}
+    eligible_groups = {hit.row['group'] for hit in entries}
+    return sorted(quarantined_groups.intersection(eligible_groups))
+
+
 def decide(snapshot, request, cohort, entries, limit, rule):
     leaders = distinct(entries, rule.identity_field, rule.pool_cap)
     if not leaders:
@@ -94,8 +104,16 @@ def decide(snapshot, request, cohort, entries, limit, rule):
         return {'items': [], 'decision': 'INSUFFICIENT_CONFIDENCE', 'observed': round(leaders[0][0], 7)}
     gap = leaders[0][0] - leaders[1][0] if len(leaders) > 1 else None
     review = confidence_review(leaders,gap,rule)
-    manual = gap is not None and gap < rule.gap or review['observed_confirmations'] < rule.confirmations
+    review['quarantine_groups'] = impacted_quarantine_groups(entries, snapshot)
+    distorted = bool(review['quarantine_groups'])
+    # A bad row that altered group competition can leave a lone entry with an
+    # inflated margin, so affected groups never auto-suggest: cards are still
+    # delivered, but routed for manual review.
+    manual = distorted or (gap is not None and gap < rule.gap) \
+        or review['observed_confirmations'] < rule.confirmations
     decision = 'NEEDS_REVIEW' if manual else 'SUGGESTED'
+    if distorted:
+        review['quarantine_reason'] = 'QUARANTINED_COMPETITOR'
     items = operator_decisions(leaders[:limit],rule)
     groups = sorted({entry['group'] for entry in items})
     review['available_groups'] = groups

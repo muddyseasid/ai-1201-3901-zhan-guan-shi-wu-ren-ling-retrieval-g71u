@@ -53,3 +53,22 @@ class TestSelection(Base):
         result = self.select([replace(self.hit,relevance=.09)])
         self.assertEqual(result['decision'],'INSUFFICIENT_CONFIDENCE')
         self.assertFalse(result['items'])
+
+    def test_quarantined_group_loses_auto_suggestion_but_keeps_cards(self):
+        degraded = replace(self.snapshot, quarantine=({'row': 0, 'key': 'rogue',
+                                                       'group': self.hit.row['group'],
+                                                       'reason': 'ends: EMPTY_WINDOW'},))
+        result = self.select([self.hit], state=degraded)
+        self.assertEqual(result['decision'], 'NEEDS_REVIEW')
+        self.assertEqual([item['key'] for item in result['items']], ['first'])
+        self.assertEqual(result['verification']['quarantine_groups'], [self.hit.row['group']])
+        self.assertEqual(result['verification']['quarantine_reason'], 'QUARANTINED_COMPETITOR')
+
+    def test_quarantine_for_other_group_does_not_tighten(self):
+        degraded = replace(self.snapshot, quarantine=({'row': 0, 'key': 'rogue',
+                                                       'group': 'electronics',
+                                                       'reason': 'ends: EMPTY_WINDOW'},))
+        result = self.select([self.hit], state=degraded)
+        self.assertEqual(result['decision'], 'SUGGESTED')
+        self.assertEqual(result['verification']['quarantine_groups'], [])
+        self.assertTrue(result['items'])
